@@ -94,7 +94,12 @@ public class MountPoint {
     init = true;
 
     for (final PortableFile dir : PortableFileImpl.getExternalAppFilesDirs()) {
-      String path = dir.getAbsolutePath().replaceFirst("/Android/data/com.google.android.diskusage/files", "");
+      // Strip the app-private suffix "/Android/data/<packageName>/files" to get the
+      // storage root. The package name must be read at runtime (BuildConfig.APPLICATION_ID),
+      // not hard-coded: with an applicationIdSuffix (e.g. ".debug") a hard-coded value would
+      // not match, leaving the root pointing at the private files dir so nothing gets scanned.
+      String suffix = "/Android/data/" + context.getPackageName() + "/files";
+      String path = dir.getAbsolutePath().replace(suffix, "");
       Timber.d("MountPoint.initMountPoints: mountpoint %s", path);
       boolean internal = !dir.isExternalStorageRemovable();
       String title =  internal ? context.getString(R.string.storage_card) : path;

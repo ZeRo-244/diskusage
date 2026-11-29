@@ -16,6 +16,13 @@ android {
         buildConfig true
         viewBinding true
     }
+    packagingOptions {
+        // Extract libscan.so to the native library dir as a real file so it can be
+        // executed as a standalone binary (see app/src/main/jni/Android.mk).
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
@@ -32,16 +39,21 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.txt'
         }
     }
-    externalNativeBuild {
-        ndkBuild {
-            path file('src/main/jni/Android.mk')
-        }
-    }
+    // The scan binary is NOT built via externalNativeBuild: ndk-build's
+    // BUILD_SHARED_LIBRARY produces a non-runnable .so (no entry point / no
+    // program interpreter -> SIGILL), and BUILD_EXECUTABLE output cannot be named
+    // "*.so" so Gradle won't package it. Instead scan.c is compiled directly into
+    // a PIE executable and shipped as jniLibs/<abi>/libscan.so — see
+    // scripts/build_libscan.sh. Re-run that script whenever src/main/jni/scan.c
+    // changes.
 }
 
 android.applicationVariants.configureEach { variant ->

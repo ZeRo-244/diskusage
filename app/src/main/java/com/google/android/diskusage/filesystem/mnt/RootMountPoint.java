@@ -23,6 +23,7 @@ import android.content.Context;
 import com.google.android.diskusage.utils.IOHelper;
 import timber.log.Timber;
 import java.io.BufferedReader;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -88,6 +89,12 @@ public class RootMountPoint extends MountPoint {
         String mountPoint = parts[1];
         Timber.d("initMountPoints: Mount point: " + mountPoint);
         String fsType = parts[2];
+
+        // Skip bind-mounted single files (e.g. Magisk module overlays of an .apk/.odex):
+        // they can't be scanned as a tree and can number in the thousands. Also skip
+        // duplicate lines for the same mount point (stacked mounts).
+        if (rootedMountPointForKey.containsKey("rooted:" + mountPoint)) continue;
+        if (new File(mountPoint).isFile()) continue;
 
         if (!mountPoint.startsWith("/mnt/asec/")) {
           MountPoint m = new RootMountPoint(mountPoint, fsType);

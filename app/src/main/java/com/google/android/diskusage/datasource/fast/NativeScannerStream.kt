@@ -52,9 +52,13 @@ class NativeScannerStream(private val process: Process) :
             val process = if (!(rootRequired && isDeviceRooted())) {
                 Runtime.getRuntime().exec(arrayOf(libscanPath, root))
             } else {
+                // Run in the global mount namespace (--mount-master). In the app's own
+                // namespace /data/data (and similar) are separate tmpfs mounts, so the
+                // scanner's same-filesystem check skips them; the global namespace exposes
+                // them as the real underlying filesystem so they get scanned.
                 arrayOf("su", "/system/bin/su", "/system/xbin/su").firstNotNullOf { su ->
                     runCatching {
-                        Runtime.getRuntime().exec(arrayOf(su))
+                        Runtime.getRuntime().exec(arrayOf(su, "--mount-master"))
                     }.getOrNull()
                 }.also {
                     it.outputStream.use { o ->

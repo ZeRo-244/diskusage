@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-path name="root" path="/"/>
+    <!-- Any other location (SD card, rooted mount points). Without this,
+         FileProvider.getUriForFile() throws for files outside /storage/emulated/0. -->
+    <root-path name="device_root" path="/"/>
 </paths>

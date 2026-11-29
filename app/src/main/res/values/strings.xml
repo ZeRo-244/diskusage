@@ -55,7 +55,15 @@
 <string name="dir_name_size">%1$s (%2$s)</string>
 <string name="apps_bulk_uninstall_not_supported">Uninstall multiple apps not supported</string>
 <string name="app_storage">App Storage</string>
-<string name="storage_card">Storage card</string>
+<string name="storage_card">Internal storage</string>
+<string name="favourite">Favourite</string>
+<string name="mount_filter_hint">Filter mount points</string>
+<string name="mount_filter_no_matches">No matches</string>
+<string name="cannot_open_root_only">Can\'t open: this file is only readable with root (e.g. inside Android/data)</string>
+<string name="root_copy_confirm">\"%1$s\" (%2$s) can only be read with root. Copy it to the app cache to open it?</string>
+<string name="root_copy_open">Copy &amp; open</string>
+<string name="root_copy_progress">Copying %1$s…</string>
+<string name="root_copy_no_space">Not enough internal space to copy this file for viewing</string>
 <string name="delete_summary">%1$d files, total size: %2$s</string>
 <string name="change_filter">Filter...</string>
 <string name="apps_filter">Apps Filter</string>

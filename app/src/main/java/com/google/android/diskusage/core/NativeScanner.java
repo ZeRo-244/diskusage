@@ -187,7 +187,9 @@ public class NativeScanner implements ProgressGenerator {
 
   public FileSystemEntry scan(@NonNull MountPoint mountPoint) throws IOException, InterruptedException {
     is = NativeScannerStream.Factory.create(mountPoint.getRoot(), mountPoint.isRootRequired());
-    // while (getByte() != 0);
+    // scan.c emits a leading NUL byte before the tree; consume it, otherwise
+    // getType() reads the NUL and throws, silently falling back to the Java scanner.
+    while (getByte() != 0);
 
     Type type = getType();
     if (type != Type.DIR) throw new RuntimeException("Error: no mount point");

@@ -61,6 +61,7 @@ import com.google.android.diskusage.filesystem.entity.FileSystemRoot;
 import com.google.android.diskusage.filesystem.entity.FileSystemSuperRoot;
 import com.google.android.diskusage.filesystem.entity.FileSystemSystemSpace;
 import com.google.android.diskusage.ui.common.ScanProgressDialog;
+import com.google.android.diskusage.utils.DeviceHelper;
 import timber.log.Timber;
 
 import org.jetbrains.annotations.Contract;
@@ -258,6 +259,32 @@ public class DiskUsage extends LoadableActivity {
     }
   }
 
+  /**
+   * Root scans show storage through its raw backing paths; the same files are usually also
+   * reachable through the app-readable /storage view (this app has All-files access):
+   * <ul>
+   *   <li>/mnt/media_rw/&lt;uuid&gt;/... (raw SD card) -> /storage/&lt;uuid&gt;/...</li>
+   *   <li>/data/media/&lt;user&gt;/... (raw internal storage) -> /storage/emulated/&lt;user&gt;/...</li>
+   * </ul>
+   * Prefer that, so no root copy is needed. (Android/data still stays unreadable this way.)
+   */
+  @NonNull
+  private static File toAppReadableFile(@NonNull File file) {
+    if (file.canRead()) return file;
+    String p = file.getPath();
+    String[][] mappings = {
+        {"/mnt/media_rw/", "/storage/"},
+        {"/data/media/", "/storage/emulated/"},
+    };
+    for (String[] m : mappings) {
+      if (p.startsWith(m[0])) {
+        File mapped = new File(m[1] + p.substring(m[0].length()));
+        if (mapped.canRead()) return mapped;
+      }
+    }
+    return file;
+  }
+
   public void view(FileSystemEntry entry) {
     Intent intent = new Intent(Intent.ACTION_VIEW);
     intent.addCategory(Intent.CATEGORY_DEFAULT);
@@ -275,11 +302,27 @@ public class DiskUsage extends LoadableActivity {
     }
 
     String path = entry.absolutePath();
-    File file = new File(path);
-    Uri uri = Uri.fromFile(file);
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-      uri = FileProvider.getUriForFile(this, BuildConfig.APPLICATION_ID + ".provider", file);
+    File file = toAppReadableFile(new File(path));
+    if (!file.canRead()) {
+      // e.g. a file seen through a root scan (/data/..., or Android/data on the raw
+      // SD card mount): viewers read through this app, which can't read it. With root,
+      // copy it via su into the app cache and open the copy.
+      if (entry.children == null && DeviceHelper.isDeviceRooted()) {
+        openRootOnly(path, entry.name);
+      } else {
+        ToastKt.toast(R.string.cannot_open_root_only);
+      }
+      return;
+    }
+    Uri uri;
+    try {
+      uri = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+          ? FileProvider.getUriForFile(this, BuildConfig.APPLICATION_ID + ".provider", file)
+          : Uri.fromFile(file);
+    } catch (IllegalArgumentException e) {
+      Timber.e(e, "view: no FileProvider root for %s", file);
+      ToastKt.toast(R.string.no_viewer_found);
+      return;
     }
 
     if (file.isDirectory()) {
@@ -335,9 +378,13 @@ public class DiskUsage extends LoadableActivity {
       return;
     }
 
-    String fileName = entry.name;
+    openFileWithViewer(uri, entry.name);
+  }
+
+  /** Opens {@code uri} in a viewer chosen by the MIME type of {@code fileName}'s extension. */
+  private void openFileWithViewer(Uri uri, String fileName) {
     int dot = fileName.lastIndexOf(".");
-    Log.d("diskusage", "name: " + fileName + " path: " + path + " dot: " + dot);
+    Timber.d("openFileWithViewer: name=%s uri=%s", fileName, uri);
     if (dot != -1) {
       String extension = fileName.substring(dot + 1).toLowerCase();
 
@@ -346,7 +393,7 @@ public class DiskUsage extends LoadableActivity {
       Log.d("diskusage", "extension: " + extension + " mime: " + mime);
 
       try {
-        intent = new Intent(Intent.ACTION_VIEW);
+        Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.addCategory(Intent.CATEGORY_DEFAULT);
         if (mime != null) {
           intent.setDataAndType(uri, mime);
@@ -361,6 +408,222 @@ public class DiskUsage extends LoadableActivity {
       }
     }
     ToastKt.toast(R.string.no_viewer_found);
+  }
+
+  // ---- Opening root-only files ----------------------------------------------------
+  // A viewer reads the file through this app's FileProvider, i.e. with this app's uid,
+  // so files only root can read (/data/..., Android/data on the raw SD mount) can't be
+  // shared directly. Instead the file is streamed through `su cat` into the app's own
+  // cache dir (owned by the app, so no ownership/SELinux fixups) and that copy is opened.
+
+  private static final long ROOT_COPY_CONFIRM_BYTES = 100L * 1024 * 1024;
+
+  @NonNull
+  private static String shellQuote(@NonNull String s) {
+    return "'" + s.replace("'", "'\\''") + "'";
+  }
+
+  private static Process su(String command) throws IOException {
+    return Runtime.getRuntime().exec(new String[] {"su", "--mount-master", "-c", command});
+  }
+
+  /** Prefer the zero-copy SD card view; fall back to copying via su. */
+  private void openRootOnly(@NonNull final String path, @NonNull final String fileName) {
+    new Thread(() -> {
+      final File direct = sdViewFile(path);
+      handler.post(() -> {
+        if (direct == null) {
+          openViaRoot(path, fileName);
+          return;
+        }
+        try {
+          openFileWithViewer(FileProvider.getUriForFile(
+              this, BuildConfig.APPLICATION_ID + ".provider", direct), fileName);
+        } catch (IllegalArgumentException e) {
+          Timber.e(e, "openRootOnly: no FileProvider root for %s", direct);
+          openViaRoot(path, fileName);
+        }
+      });
+    }).start();
+  }
+
+  /**
+   * Zero-copy access to a root-only file on a removable SD card (e.g. inside Android/data).
+   *
+   * <p>vold exposes each public volume through an sdcardfs view
+   * {@code /mnt/pass_through/<user>/<uuid>} whose files have group {@code everybody}, which
+   * every app is a member of, and SELinux type {@code sdcardfs}, which app domains may read.
+   * Only its 0700 parent dir keeps apps out. So root bind-mounts that view (read-only) into
+   * this app's own files dir, inside this process's mount namespace; the app — and through
+   * FileProvider any viewer — can then read the original file directly.
+   *
+   * <p>Must run off the main thread (invokes su). Returns null if not applicable or it fails.
+   */
+  private File sdViewFile(@NonNull String path) {
+    int userId = android.os.Process.myUid() / 100000;
+    // volume = name of the pass-through view under /mnt/pass_through/<user>/, rest = path
+    // relative to that view's root.
+    String volume;
+    String rest;
+    String internalRaw = "/data/media/";
+    String internalStorage = "/storage/emulated/";
+    if (path.startsWith(internalRaw) || path.startsWith(internalStorage)) {
+      // Internal storage: view "emulated" contains <user>/... like /data/media.
+      volume = "emulated";
+      rest = path.substring(path.startsWith(internalRaw)
+          ? internalRaw.length() : internalStorage.length());
+    } else {
+      if (path.startsWith("/mnt/media_rw/")) {
+        rest = path.substring("/mnt/media_rw/".length());
+      } else if (path.startsWith("/storage/")) {
+        rest = path.substring("/storage/".length());
+      } else {
+        return null;
+      }
+      int slash = rest.indexOf('/');
+      if (slash <= 0) return null;
+      volume = rest.substring(0, slash);  // SD card uuid
+      rest = rest.substring(slash + 1);
+      if (volume.equals("self")) return null;
+    }
+
+    // Use the /data/data form: it's the path the mount is recorded under, so the
+    // read-only remount below finds it.
+    String mountDir = "/data/data/" + getPackageName() + "/files/sdview/" + volume;
+    File target = new File(mountDir, rest);
+    if (target.canRead()) return target;  // already mounted in this process
+
+    //noinspection ResultOfMethodCallIgnored
+    new File(mountDir).mkdirs();
+    int pid = android.os.Process.myPid();
+    String src = "/mnt/pass_through/" + userId + "/" + volume;
+    String ns = "nsenter -t " + pid + " -m -- ";
+    try {
+      // toybox's `mount -o remount,bind,ro` resolves the bind back to its source mount and
+      // fails with EBUSY, and it may report EBUSY on the bind itself even though it worked.
+      // So: bind, then make it read-only with Magisk's busybox (toybox as fallback), and
+      // judge success only by whether the file is readable afterwards.
+      String ro = "-o remount,bind,ro " + shellQuote(mountDir);
+      Process p = su(ns + "mount --bind " + shellQuote(src) + " " + shellQuote(mountDir) + "; "
+          + ns + "/data/adb/magisk/busybox mount " + ro + " || " + ns + "mount " + ro);
+      int rc = p.waitFor();
+      Timber.d("sdViewFile: bind %s -> %s rc=%d", src, mountDir, rc);
+    } catch (Exception e) {
+      Timber.e(e, "sdViewFile: mount failed");
+      return null;
+    }
+    return target.canRead() ? target : null;
+  }
+
+  private void openViaRoot(@NonNull final String path, @NonNull final String fileName) {
+    new Thread(() -> {
+      long size = -1;
+      try {
+        Process p = su("stat -c %s " + shellQuote(path));
+        java.io.BufferedReader r =
+            new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+        String line = r.readLine();
+        p.waitFor();
+        if (line != null) size = Long.parseLong(line.trim());
+      } catch (Exception e) {
+        Timber.e(e, "openViaRoot: stat failed for %s", path);
+      }
+      final long fileSize = size;
+      handler.post(() -> {
+        if (fileSize < 0) {
+          ToastKt.toast(R.string.cannot_open_root_only);
+          return;
+        }
+        File cacheDir = getCacheDir();
+        if (cacheDir.getUsableSpace() < fileSize + 50L * 1024 * 1024) {
+          ToastKt.toast(R.string.root_copy_no_space);
+          return;
+        }
+        if (fileSize < ROOT_COPY_CONFIRM_BYTES) {
+          copyViaRootAndOpen(path, fileName, fileSize);
+        } else {
+          new AlertDialog.Builder(this)
+              .setMessage(getString(R.string.root_copy_confirm, fileName,
+                  android.text.format.Formatter.formatShortFileSize(this, fileSize)))
+              .setPositiveButton(R.string.root_copy_open,
+                  (d, w) -> copyViaRootAndOpen(path, fileName, fileSize))
+              .setNegativeButton(android.R.string.cancel, null)
+              .show();
+        }
+      });
+    }).start();
+  }
+
+  @SuppressWarnings("deprecation")
+  private void copyViaRootAndOpen(final String path, final String fileName, final long size) {
+    final File dir = new File(getCacheDir(), "root_view");
+    final File dst = new File(dir, fileName);
+    final android.app.ProgressDialog progress = new android.app.ProgressDialog(this);
+    progress.setMessage(getString(R.string.root_copy_progress, fileName));
+    progress.setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL);
+    progress.setMax(100);
+    final Process[] proc = new Process[1];
+    final boolean[] cancelled = {false};
+    progress.setOnCancelListener(d -> {
+      cancelled[0] = true;
+      if (proc[0] != null) proc[0].destroy();
+    });
+    progress.show();
+
+    new Thread(() -> {
+      boolean ok = false;
+      try {
+        // Keep at most one copy around: clear the previous one first.
+        File[] old = dir.listFiles();
+        if (old != null) for (File f : old) //noinspection ResultOfMethodCallIgnored
+          f.delete();
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        proc[0] = su("cat " + shellQuote(path));
+        long copied = 0;
+        try (java.io.InputStream in = proc[0].getInputStream();
+             java.io.OutputStream out = new java.io.FileOutputStream(dst)) {
+          byte[] buf = new byte[1 << 16];
+          int n;
+          int lastPct = -1;
+          while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+            copied += n;
+            final int pct = size > 0 ? (int) (copied * 100 / size) : 0;
+            if (pct != lastPct) {
+              lastPct = pct;
+              handler.post(() -> progress.setProgress(pct));
+            }
+          }
+        }
+        ok = proc[0].waitFor() == 0 && copied == size && !cancelled[0];
+      } catch (Exception e) {
+        Timber.e(e, "copyViaRootAndOpen: copy failed for %s", path);
+      }
+      final boolean success = ok;
+      handler.post(() -> {
+        if (progress.isShowing()) progress.dismiss();
+        if (cancelled[0]) {
+          //noinspection ResultOfMethodCallIgnored
+          dst.delete();
+          return;
+        }
+        if (!success) {
+          //noinspection ResultOfMethodCallIgnored
+          dst.delete();
+          ToastKt.toast(R.string.cannot_open_root_only);
+          return;
+        }
+        try {
+          Uri uri = FileProvider.getUriForFile(
+              this, BuildConfig.APPLICATION_ID + ".provider", dst);
+          openFileWithViewer(uri, fileName);
+        } catch (IllegalArgumentException e) {
+          Timber.e(e, "copyViaRootAndOpen: no FileProvider root for %s", dst);
+          ToastKt.toast(R.string.no_viewer_found);
+        }
+      });
+    }).start();
   }
 
   public void rescan() {
@@ -519,6 +782,7 @@ public class DiskUsage extends LoadableActivity {
       rootElement = scanner.scan(mountPoint);
       handler.removeCallbacks(progressUpdater);
     } catch (RuntimeException e) {
+      Timber.e(e, "NativeScanner failed for %s, falling back to Java scanner", mountPoint.getRoot());
       final Scanner scanner = new Scanner(20, stats.blockSize, stats.busyBlocks, heap);
       progressUpdater = makeProgressUpdater(scanner, stats);
       handler.post(progressUpdater);

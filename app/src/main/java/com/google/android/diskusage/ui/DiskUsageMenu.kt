@@ -241,8 +241,11 @@ class DiskUsageMenu(val diskusage: DiskUsage) {
 
         val view = !(selectedEntity === diskusage.fileSystemState.masterRoot.children[0]
                 || selectedEntity is FileSystemSpecial)
+        // Rescan is always available; Show only for a real file/dir (as before the
+        // ViewModel refactor, which enabled Rescan here instead of Show by mistake).
+        viewModel.enableRescanButton()
         if (view) {
-            viewModel.enableRescanButton()
+            viewModel.enableShowButton()
         } else {
             viewModel.disableShowButton()
         }
