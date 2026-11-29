@@ -38,6 +38,20 @@ android {
         }
     }
 
+    // Release signing: credentials come from DISKUSAGE_* Gradle properties, kept outside
+    // the repo (e.g. ~/.gradle/gradle.properties). Without them the release APK is unsigned.
+    def releaseSigningAvailable = project.hasProperty('DISKUSAGE_STORE_FILE')
+    signingConfigs {
+        if (releaseSigningAvailable) {
+            release {
+                storeFile file(DISKUSAGE_STORE_FILE)
+                storePassword DISKUSAGE_STORE_PASSWORD
+                keyAlias DISKUSAGE_KEY_ALIAS
+                keyPassword DISKUSAGE_KEY_PASSWORD
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix ".debug"
@@ -45,6 +59,9 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.txt'
+            if (releaseSigningAvailable) {
+                signingConfig signingConfigs.release
+            }
         }
     }
     // The scan binary is NOT built via externalNativeBuild: ndk-build's

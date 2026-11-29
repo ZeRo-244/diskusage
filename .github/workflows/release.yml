@@ -1,0 +1,101 @@
+# Build, sign and publish a GitHub release when a version tag is pushed.
+#
+#   git tag -a v5.0-alpha1-fork1 -F notes.md   # tag message = release notes
+#   git push origin v5.0-alpha1-fork1
+#
+# Release notes are the annotated tag's message (falls back to GitHub's generated notes
+# for lightweight tags); the APK checksum and signing certificate are appended.
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   DISKUSAGE_KEYSTORE_BASE64   base64 of the release keystore (.jks)
+#   DISKUSAGE_STORE_PASSWORD    keystore password
+#   DISKUSAGE_KEY_ALIAS         key alias
+#   DISKUSAGE_KEY_PASSWORD      key password
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      # SHA-256 of the expected release signing certificate. The job fails if the APK is
+      # signed with anything else, so a wrong/rotated secret can't silently publish.
+      EXPECTED_CERT_SHA256: ccfaa3266db0520b09a438503dbf381cc127ebb6fd720cfe5d7a62b86a8680cd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # actions/checkout can turn the annotated tag into a lightweight one; refetch it so
+      # the tag message (release notes) is available.
+      - name: Fetch tag object
+        run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Restore keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DISKUSAGE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Secret DISKUSAGE_KEYSTORE_BASE64 is not set"; exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Build signed release APK
+        env:
+          # ORG_GRADLE_PROJECT_<name> becomes Gradle property <name> (see app/build.gradle).
+          ORG_GRADLE_PROJECT_DISKUSAGE_STORE_FILE: ${{ runner.temp }}/release.jks
+          ORG_GRADLE_PROJECT_DISKUSAGE_STORE_PASSWORD: ${{ secrets.DISKUSAGE_STORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_DISKUSAGE_KEY_ALIAS: ${{ secrets.DISKUSAGE_KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_DISKUSAGE_KEY_PASSWORD: ${{ secrets.DISKUSAGE_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Verify signature
+        id: apk
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*-release.apk)
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          CERT=$(grep -m1 "certificate SHA-256 digest" "$RUNNER_TEMP/certs.txt" | awk '{print $NF}')
+          if [ "$CERT" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::APK signed with unexpected certificate $CERT"; exit 1
+          fi
+          (cd "$(dirname "$APK")" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "cert=$CERT" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.apk.outputs.apk }}
+          CERT: ${{ steps.apk.outputs.cert }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          NOTES="$RUNNER_TEMP/notes.md"
+          if [ "$(git cat-file -t "refs/tags/$TAG")" = "tag" ]; then
+            git for-each-ref "refs/tags/$TAG" --format='%(contents)' > "$NOTES"
+            GENERATE=""
+          else
+            : > "$NOTES"
+            GENERATE="--generate-notes"
+          fi
+          {
+            echo ""
+            echo "---"
+            echo "APK SHA-256: \`$(cut -d' ' -f1 "$APK.sha256")\`"
+            echo ""
+            echo "Signing certificate SHA-256: \`$(echo "$CERT" | sed 's/../&:/g; s/:$//' | tr a-f A-F)\`"
+          } >> "$NOTES"
+          gh release create "$TAG" "$APK" "$APK.sha256" \
+            --title "DiskUsage ${TAG#v}" --notes-file "$NOTES" $GENERATE

@@ -2,4 +2,7 @@
 <lint>
     <issue id="MissingTranslation" severity="warning" />
     <issue id="NewApi" severity="warning" />
+    <!-- Google Play-only requirement (targetSdk >= 33). Releases are published on GitHub, not
+         Play; raising targetSdk changes runtime behaviour and needs its own testing. -->
+    <issue id="ExpiredTargetSdkVersion" severity="warning" />
 </lint>
