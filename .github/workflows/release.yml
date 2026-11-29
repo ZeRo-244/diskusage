@@ -1,6 +1,7 @@
 # Build, sign and publish a GitHub release when a version tag is pushed.
 #
-#   git tag -a v5.0-alpha1-fork1 -F notes.md   # tag message = release notes
+#   git tag -a --cleanup=verbatim v5.0-alpha1-fork1 -F notes.md   # tag message = release notes
+#   (--cleanup=verbatim keeps markdown "## headings", which git otherwise strips as comments)
 #   git push origin v5.0-alpha1-fork1
 #
 # Release notes are the annotated tag's message (falls back to GitHub's generated notes
@@ -19,7 +20,9 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: write       # create the release
+  id-token: write       # OIDC identity for signing the build provenance attestation
+  attestations: write   # store the attestation
 
 jobs:
   release:
@@ -75,6 +78,14 @@ jobs:
           echo "apk=$APK" >> "$GITHUB_OUTPUT"
           echo "cert=$CERT" >> "$GITHUB_OUTPUT"
 
+      # Signed SLSA build provenance: proves this APK (by checksum) was built by this
+      # workflow run from this commit. Verify a download with:
+      #   gh attestation verify <apk> -R ZeRo-244/diskusage
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.apk.outputs.apk }}
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,6 +107,8 @@ jobs:
             echo "APK SHA-256: \`$(cut -d' ' -f1 "$APK.sha256")\`"
             echo ""
             echo "Signing certificate SHA-256: \`$(echo "$CERT" | sed 's/../&:/g; s/:$//' | tr a-f A-F)\`"
+            echo ""
+            echo "Build provenance: [attestation](https://github.com/$GITHUB_REPOSITORY/attestations) — verify with \`gh attestation verify $(basename "$APK") -R $GITHUB_REPOSITORY\`"
           } >> "$NOTES"
           gh release create "$TAG" "$APK" "$APK.sha256" \
             --title "DiskUsage ${TAG#v}" --notes-file "$NOTES" $GENERATE
