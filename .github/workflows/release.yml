@@ -110,5 +110,10 @@ jobs:
             echo ""
             echo "Build provenance: [attestation](https://github.com/$GITHUB_REPOSITORY/attestations) — verify with \`gh attestation verify $(basename "$APK") -R $GITHUB_REPOSITORY\`"
           } >> "$NOTES"
+          # Re-pushing a tag (git push --force origin <tag>) rebuilds and replaces its release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists: replacing it"
+            gh release delete "$TAG" --yes
+          fi
           gh release create "$TAG" "$APK" "$APK.sha256" \
             --title "DiskUsage ${TAG#v}" --notes-file "$NOTES" $GENERATE
