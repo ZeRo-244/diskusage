@@ -45,6 +45,9 @@ class DiskUsageMenu(val diskusage: DiskUsage) {
         return true
     }
 
+    /** True while a search filter is applied (the diagram shows only matching entries). */
+    fun isSearching(): Boolean = !searchPattern.isNullOrEmpty()
+
     fun searchRequest() {
     }
 
@@ -99,6 +102,14 @@ class DiskUsageMenu(val diskusage: DiskUsage) {
         updateMenu()
         diskusage.setContentView(view)
         diskusage.invalidateOptionsMenu()
+        // After a reload (e.g. returning from another app) the search text is restored into
+        // the SearchView without being submitted. Re-apply it to the new tree, otherwise the
+        // field shows a query while the diagram is unfiltered — and a tap or long-press then
+        // hits entries the user believes are filtered out. Drop results cached for the old tree.
+        searchPattern?.takeIf { it.isNotEmpty() }?.let {
+            searchManager.cancelSearch()
+            applyPattern(it)
+        }
     }
 
     fun applyPattern(searchQuery: String?) {

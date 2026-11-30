@@ -55,9 +55,11 @@ import com.google.android.diskusage.databinding.ActivityCommonBinding;
 import com.google.android.diskusage.datasource.StatFsSource;
 import com.google.android.diskusage.filesystem.entity.FileSystemEntry;
 import com.google.android.diskusage.filesystem.entity.FileSystemEntrySmall;
+import com.google.android.diskusage.filesystem.entity.FileSystemFile;
 import com.google.android.diskusage.filesystem.entity.FileSystemFreeSpace;
 import com.google.android.diskusage.filesystem.entity.FileSystemPackage;
 import com.google.android.diskusage.filesystem.entity.FileSystemRoot;
+import com.google.android.diskusage.filesystem.entity.FileSystemSpecial;
 import com.google.android.diskusage.filesystem.entity.FileSystemSuperRoot;
 import com.google.android.diskusage.filesystem.entity.FileSystemSystemSpace;
 import com.google.android.diskusage.ui.common.ScanProgressDialog;
@@ -308,7 +310,7 @@ public class DiskUsage extends LoadableActivity {
       // SD card mount): viewers read through this app, which can't read it. With root,
       // copy it via su into the app cache and open the copy.
       if (entry.children == null && DeviceHelper.isDeviceRooted()) {
-        openRootOnly(path, entry.name);
+        openRootOnly(path, entry.name, this::openFileWithViewer);
       } else {
         ToastKt.toast(R.string.cannot_open_root_only);
       }
@@ -410,6 +412,255 @@ public class DiskUsage extends LoadableActivity {
     ToastKt.toast(R.string.no_viewer_found);
   }
 
+  /** Something to do with a file once a shareable content:// URI for it exists. */
+  private interface FileUriAction {
+    void run(Uri uri, String fileName);
+  }
+
+  @NonNull
+  private static String mimeTypeFor(@NonNull String fileName) {
+    int dot = fileName.lastIndexOf('.');
+    String mime = dot == -1 ? null : MimeTypeMap.getSingleton()
+        .getMimeTypeFromExtension(fileName.substring(dot + 1).toLowerCase());
+    return mime != null ? mime : "application/octet-stream";
+  }
+
+  /**
+   * Gets a content:// URI for a file entry and runs {@code action} with it, using the same
+   * routes as Open for files this app can't read (sdcardfs view, else root copy).
+   */
+  private void withFileUri(@NonNull FileSystemEntry entry, @NonNull FileUriAction action) {
+    String path = entry.absolutePath();
+    File file = toAppReadableFile(new File(path));
+    if (!file.canRead()) {
+      if (DeviceHelper.isDeviceRooted()) {
+        openRootOnly(path, entry.name, action);
+      } else {
+        ToastKt.toast(R.string.cannot_open_root_only);
+      }
+      return;
+    }
+    try {
+      action.run(FileProvider.getUriForFile(
+          this, BuildConfig.APPLICATION_ID + ".provider", file), entry.name);
+    } catch (IllegalArgumentException e) {
+      Timber.e(e, "withFileUri: no FileProvider root for %s", file);
+      ToastKt.toast(R.string.no_viewer_found);
+    }
+  }
+
+  private void shareFile(Uri uri, String fileName) {
+    Intent send = new Intent(Intent.ACTION_SEND);
+    send.setType(mimeTypeFor(fileName));
+    send.putExtra(Intent.EXTRA_STREAM, uri);
+    send.setClipData(android.content.ClipData.newRawUri(fileName, uri));
+    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    try {
+      startActivity(Intent.createChooser(send, getString(R.string.menu_share)));
+    } catch (ActivityNotFoundException e) {
+      ToastKt.toast(R.string.no_viewer_found);
+    }
+  }
+
+  private void copyPath(@NonNull FileSystemEntry entry) {
+    android.content.ClipboardManager cm =
+        (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+    cm.setPrimaryClip(android.content.ClipData.newPlainText(entry.name, entry.absolutePath()));
+    if (Build.VERSION.SDK_INT < 33) {  // Android 13+ shows its own "copied" confirmation
+      ToastKt.toast(R.string.path_copied);
+    }
+  }
+
+  // ---- Press-and-hold menu --------------------------------------------------------
+
+  /** Called (on the main thread) when an entry in the diagram is pressed and held. */
+  public void showEntryMenu(@NonNull FileSystemEntry pressed) {
+    if (fileSystemState == null) return;
+    // "N small files" blocks stand for their directory, like Open does.
+    final FileSystemEntry entry = pressed instanceof FileSystemEntrySmall ? pressed.parent : pressed;
+    if (entry == null || entry instanceof FileSystemSpecial) return;  // free space / system data
+
+    final boolean packageRelated = entry instanceof FileSystemPackage
+        || entry.parent instanceof FileSystemPackage;
+    final boolean realPath = entry instanceof FileSystemFile || entry instanceof FileSystemRoot;
+    if (!packageRelated && !realPath) return;  // synthetic nodes such as "Apps"
+
+    getWindow().getDecorView().performHapticFeedback(
+        android.view.HapticFeedbackConstants.LONG_PRESS);
+
+    final boolean isFile = entry.children == null;
+    final ArrayList<String> labels = new ArrayList<>();
+    final ArrayList<Runnable> actions = new ArrayList<>();
+    labels.add(getString(R.string.button_show));
+    actions.add(() -> view(entry));
+    if (!packageRelated) {
+      if (isFile) {
+        labels.add(getString(R.string.menu_share));
+        actions.add(() -> withFileUri(entry, this::shareFile));
+      }
+      labels.add(getString(R.string.menu_copy_path));
+      actions.add(() -> copyPath(entry));
+      // In search results a directory only shows the matching part of its content, so
+      // deleting it would delete more than is visible: allow files only while searching.
+      if (entry.isDeletable() && (isFile || !menu.isSearching())) {
+        labels.add(getString(R.string.button_delete));
+        actions.add(() -> requestDelete(entry));
+      }
+    }
+
+    new AlertDialog.Builder(this)
+        .setTitle(entry.name + " (" + entry.sizeString().trim() + ")")
+        .setItems(labels.toArray(new String[0]), (d, which) -> actions.get(which).run())
+        .show();
+  }
+
+  /**
+   * Deletes with this app's own permissions where it can (existing confirmation + background
+   * delete), otherwise — on a rooted device — with `su rm -rf` after an explicit confirmation.
+   */
+  private void requestDelete(@NonNull FileSystemEntry entry) {
+    String abs = entry.absolutePath();
+    File file = new File(abs);
+    File parent = file.getParentFile();
+    MountPoint mountPoint = MountPoint.getForKey(this, key);
+    boolean restricted = abs.matches(".*/Android/(data|obb)(/.*)?");  // apps can't touch these
+    boolean appCanDelete = mountPoint != null && !mountPoint.isRootRequired() && !restricted
+        && file.exists() && parent != null && parent.canWrite();
+    if (appCanDelete) {
+      askForDeletion(entry);
+    } else if (DeviceHelper.isDeviceRooted()) {
+      confirmRootDelete(entry, abs);
+    } else {
+      ToastKt.toast(R.string.delete_needs_root);
+    }
+  }
+
+  // Never deleted as root, nor anything inside them: system partitions and Android's
+  // internal views of storage.
+  private static final String[] ROOT_DELETE_PROTECTED_TREES = {
+      "/system", "/system_ext", "/vendor", "/product", "/odm", "/apex", "/bootstrap-apex",
+      "/proc", "/sys", "/dev", "/config", "/linkerconfig", "/debug_ramdisk", "/data_mirror",
+      "/metadata", "/mnt/runtime", "/mnt/pass_through", "/mnt/user", "/mnt/installer",
+      "/mnt/androidwritable",
+  };
+  // These directories (and their ancestors) are never deleted, though their content may be.
+  private static final String[] ROOT_DELETE_PROTECTED_DIRS = {
+      "/data/data", "/data/app", "/data/user", "/data/user_de", "/data/media", "/data/misc",
+      "/data/system", "/data/system_ce", "/data/system_de", "/data/vendor", "/data/adb",
+      "/data/local", "/mnt/media_rw", "/storage", "/storage/emulated", "/sdcard",
+  };
+  // Direct children of these are whole volumes or users (e.g. /data/media/0).
+  private static final String[] ROOT_DELETE_VOLUME_PARENTS = {
+      "/data/media", "/data/user", "/data/user_de", "/data/misc_ce", "/data/misc_de",
+      "/data/system_ce", "/data/system_de", "/data/vendor_ce", "/data/vendor_de",
+      "/mnt/media_rw", "/storage", "/storage/emulated",
+  };
+
+  /** Returns why {@code path} must not be deleted as root, or null if it may be. */
+  private String rootDeleteRefusal(@NonNull String path) {
+    if (!path.startsWith("/") || path.equals("/") || path.contains("/../")) {
+      return getString(R.string.root_delete_reason_system);
+    }
+    for (String t : ROOT_DELETE_PROTECTED_TREES) {
+      if (path.equals(t) || path.startsWith(t + "/")) {
+        return getString(R.string.root_delete_reason_system);
+      }
+    }
+    for (String d : ROOT_DELETE_PROTECTED_DIRS) {
+      if (d.equals(path) || d.startsWith(path + "/")) {
+        return getString(R.string.root_delete_reason_storage_root);
+      }
+    }
+    String parent = path.substring(0, path.lastIndexOf('/'));
+    if (parent.isEmpty()) return getString(R.string.root_delete_reason_system);  // /data, ...
+    for (String v : ROOT_DELETE_VOLUME_PARENTS) {
+      if (parent.equals(v)) return getString(R.string.root_delete_reason_storage_root);
+    }
+    return null;
+  }
+
+  private void confirmRootDelete(@NonNull final FileSystemEntry entry, @NonNull final String path) {
+    String refusal = rootDeleteRefusal(path);
+    if (refusal != null) {
+      new AlertDialog.Builder(this)
+          .setMessage(getString(R.string.root_delete_refused, path, refusal))
+          .setPositiveButton(android.R.string.ok, null).show();
+      return;
+    }
+    // Refuse paths containing a mount point (rm -rf would descend into it). Checked in the
+    // global mount namespace, where the deletion runs.
+    new Thread(() -> {
+      String mounted = null;
+      try {
+        Process p = su("cat /proc/self/mounts");
+        java.io.BufferedReader r =
+            new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+        String line;
+        while ((line = r.readLine()) != null) {
+          String[] parts = line.split(" ");
+          if (parts.length < 2) continue;
+          String mp = parts[1].replace("\\040", " ");
+          if (mp.equals(path) || mp.startsWith(path + "/")) {
+            mounted = mp;
+            break;
+          }
+        }
+        p.waitFor();
+      } catch (Exception e) {
+        Timber.e(e, "confirmRootDelete: reading mounts failed");
+        mounted = "?";
+      }
+      final String mountInside = mounted;
+      handler.post(() -> {
+        if (mountInside != null) {
+          new AlertDialog.Builder(this)
+              .setMessage(getString(R.string.root_delete_refused, path,
+                  getString(R.string.root_delete_reason_mount, mountInside)))
+              .setPositiveButton(android.R.string.ok, null).show();
+          return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.root_delete_title)
+            .setMessage(getString(R.string.root_delete_message, path, entry.sizeString().trim()))
+            .setPositiveButton(R.string.button_delete, (d, w) -> runRootDelete(entry, path))
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+      });
+    }).start();
+  }
+
+  @SuppressWarnings("deprecation")
+  private void runRootDelete(@NonNull final FileSystemEntry entry, @NonNull final String path) {
+    final android.app.ProgressDialog progress = new android.app.ProgressDialog(this);
+    progress.setMessage(getString(R.string.deleting_path, path));
+    progress.setIndeterminate(true);
+    progress.setCancelable(false);
+    progress.show();
+    new Thread(() -> {
+      boolean gone = false;
+      try {
+        su("rm -rf -- " + shellQuote(path)).waitFor();
+        Process check = su("if [ -e " + shellQuote(path) + " ] || [ -L " + shellQuote(path)
+            + " ]; then echo EXISTS; else echo GONE; fi");
+        String line = new java.io.BufferedReader(
+            new java.io.InputStreamReader(check.getInputStream())).readLine();
+        check.waitFor();
+        gone = "GONE".equals(line);
+      } catch (Exception e) {
+        Timber.e(e, "runRootDelete failed for %s", path);
+      }
+      final boolean success = gone;
+      handler.post(() -> {
+        if (progress.isShowing()) progress.dismiss();
+        if (success) {
+          fileSystemState.removeInRenderThread(entry);
+          ToastKt.toast(getString(R.string.root_delete_done, path));
+        } else {
+          ToastKt.longToast(getString(R.string.root_delete_failed, path));
+        }
+      });
+    }).start();
+  }
   // ---- Opening root-only files ----------------------------------------------------
   // A viewer reads the file through this app's FileProvider, i.e. with this app's uid,
   // so files only root can read (/data/..., Android/data on the raw SD mount) can't be
@@ -428,20 +679,21 @@ public class DiskUsage extends LoadableActivity {
   }
 
   /** Prefer the zero-copy SD card view; fall back to copying via su. */
-  private void openRootOnly(@NonNull final String path, @NonNull final String fileName) {
+  private void openRootOnly(@NonNull final String path, @NonNull final String fileName,
+                            @NonNull final FileUriAction action) {
     new Thread(() -> {
       final File direct = sdViewFile(path);
       handler.post(() -> {
         if (direct == null) {
-          openViaRoot(path, fileName);
+          openViaRoot(path, fileName, action);
           return;
         }
         try {
-          openFileWithViewer(FileProvider.getUriForFile(
+          action.run(FileProvider.getUriForFile(
               this, BuildConfig.APPLICATION_ID + ".provider", direct), fileName);
         } catch (IllegalArgumentException e) {
           Timber.e(e, "openRootOnly: no FileProvider root for %s", direct);
-          openViaRoot(path, fileName);
+          openViaRoot(path, fileName, action);
         }
       });
     }).start();
@@ -515,7 +767,8 @@ public class DiskUsage extends LoadableActivity {
     return target.canRead() ? target : null;
   }
 
-  private void openViaRoot(@NonNull final String path, @NonNull final String fileName) {
+  private void openViaRoot(@NonNull final String path, @NonNull final String fileName,
+                           @NonNull final FileUriAction action) {
     new Thread(() -> {
       long size = -1;
       try {
@@ -540,13 +793,13 @@ public class DiskUsage extends LoadableActivity {
           return;
         }
         if (fileSize < ROOT_COPY_CONFIRM_BYTES) {
-          copyViaRootAndOpen(path, fileName, fileSize);
+          copyViaRootAndOpen(path, fileName, fileSize, action);
         } else {
           new AlertDialog.Builder(this)
               .setMessage(getString(R.string.root_copy_confirm, fileName,
                   android.text.format.Formatter.formatShortFileSize(this, fileSize)))
               .setPositiveButton(R.string.root_copy_open,
-                  (d, w) -> copyViaRootAndOpen(path, fileName, fileSize))
+                  (d, w) -> copyViaRootAndOpen(path, fileName, fileSize, action))
               .setNegativeButton(android.R.string.cancel, null)
               .show();
         }
@@ -555,7 +808,8 @@ public class DiskUsage extends LoadableActivity {
   }
 
   @SuppressWarnings("deprecation")
-  private void copyViaRootAndOpen(final String path, final String fileName, final long size) {
+  private void copyViaRootAndOpen(final String path, final String fileName, final long size,
+                                  final FileUriAction action) {
     final File dir = new File(getCacheDir(), "root_view");
     final File dst = new File(dir, fileName);
     final android.app.ProgressDialog progress = new android.app.ProgressDialog(this);
@@ -617,7 +871,7 @@ public class DiskUsage extends LoadableActivity {
         try {
           Uri uri = FileProvider.getUriForFile(
               this, BuildConfig.APPLICATION_ID + ".provider", dst);
-          openFileWithViewer(uri, fileName);
+          action.run(uri, fileName);
         } catch (IllegalArgumentException e) {
           Timber.e(e, "copyViaRootAndOpen: no FileProvider root for %s", dst);
           ToastKt.toast(R.string.no_viewer_found);

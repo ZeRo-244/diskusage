@@ -33,6 +33,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.Interpolator;
 import androidx.annotation.NonNull;
@@ -181,6 +182,33 @@ public class FileSystemState {
 
   private int stats_num_deletions = 0;
   private boolean screenTouching;
+
+  // Press-and-hold: a timer on the main thread fires after the long-press timeout unless
+  // the finger moves, lifts, or a second finger comes down. Touch events may arrive on the
+  // GPU render thread, so the "fired" flag is volatile and the menu runs on the main thread.
+  private Runnable longPressRunnable;
+  private volatile boolean longPressFired;
+
+  private void scheduleLongPress(final FileSystemEntry entry) {
+    cancelLongPress();
+    longPressFired = false;
+    if (entry == null) return;
+    final DiskUsage ctx = mainThreadAction.context;
+    final Runnable r = () -> {
+      longPressFired = true;
+      ctx.showEntryMenu(entry);
+    };
+    longPressRunnable = r;
+    ctx.handler.postDelayed(r, ViewConfiguration.getLongPressTimeout());
+  }
+
+  private void cancelLongPress() {
+    Runnable r = longPressRunnable;
+    if (r != null) {
+      mainThreadAction.context.handler.removeCallbacks(r);
+      longPressRunnable = null;
+    }
+  }
 
   public static class VersionedMultitouchHandler {
     boolean handleTouch(MyMotionEvent ev) {
@@ -338,6 +366,7 @@ public class FileSystemState {
     if (Math.abs(touchOffsetX) < 10 && Math.abs(touchOffsetY)< 10 && !touchMovement)
       return;
     touchMovement = true;
+    cancelLongPress();
 
     viewDepth -= touchOffsetX / FileSystemEntry.elementWidth;
     if (viewDepth * FileSystemEntry.elementWidth < -screenWidth * 0.6)
@@ -447,8 +476,10 @@ public class FileSystemState {
       return true;
     }
 
-    if (multitouchHandler.handleTouch(ev))
+    if (multitouchHandler.handleTouch(ev)) {
+      cancelLongPress();  // second finger: pinch-zoom, not a long press
       return true;
+    }
 
     float newTouchX = ev.getX();
     float newTouchY = ev.getY();
@@ -456,6 +487,7 @@ public class FileSystemState {
     int action = ev.getAction();
 
     if (multiNumTouches > 1) {
+      cancelLongPress();
       if (action == MotionEvent.ACTION_UP) {
         multiNumTouches = 0;
         screenTouching = false;
@@ -480,6 +512,9 @@ public class FileSystemState {
         touchEntry = null;
         Timber.d("warning: masterRoot selected in onTouchEvent");
       }
+      // Same visibility check as a tap: only entries actually drawn under the finger.
+      scheduleLongPress(touchEntry != null
+          && masterRoot.depth(touchEntry) <= (int) touchDepth + 1 ? touchEntry : null);
       speedX = 0;
       speedY = 0;
       prevMoveTime = ev.getEventTime();
@@ -491,6 +526,13 @@ public class FileSystemState {
       return true;
     } else if (action == MotionEvent.ACTION_UP) {
       screenTouching = false;
+      cancelLongPress();
+      if (longPressFired) {
+        // The press-and-hold menu already handled this touch; don't also select/zoom.
+        longPressFired = false;
+        touchMovement = false;
+        return true;
+      }
       newTouchX = filterX.doFilter(newTouchX);
       newTouchY = filterY.doFilter(newTouchY);
       // This prevents first touch after pinch-zoom, removed

@@ -17,7 +17,9 @@ class SearchManager(private val menu: DiskUsageMenu) {
         override fun run() {
             try {
                 val root = menu.masterRoot
-                newRoot = root?.filter(this.query, baseRoot.displayBlockSize) as FileSystemSuperRoot
+                // filter() returns null when nothing matches; finishedSearch(null) then shows
+                // the "no match" state instead of crashing on a non-null cast.
+                newRoot = root?.filter(this.query, baseRoot.displayBlockSize) as FileSystemSuperRoot?
                 if (isInterrupted) return
                 menu.diskusage.handler.post { searchFinished(this@Search) }
             } catch (ignored: SearchInterruptedException) {

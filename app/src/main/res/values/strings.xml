@@ -21,7 +21,7 @@
     <string name="app_name">DiskUsage</string>
 <string name="app_description">Utility to examine SD card content and cleanup some space there.</string>
 <string name="scaning_directories">Scanning directories...</string>
-<string name="button_show">Show</string>
+<string name="button_show">Open</string>
 <string name="button_delete">Delete</string>
 <string name="button_rescan">Rescan</string>
 <string name="button_cancel">Cancel</string>
@@ -64,6 +64,18 @@
 <string name="root_copy_open">Copy &amp; open</string>
 <string name="root_copy_progress">Copying %1$s…</string>
 <string name="root_copy_no_space">Not enough internal space to copy this file for viewing</string>
+<string name="menu_share">Share</string>
+<string name="menu_copy_path">Copy path</string>
+<string name="path_copied">Path copied</string>
+<string name="delete_needs_root">This location can only be deleted with root</string>
+<string name="root_delete_title">Delete as root?</string>
+<string name="root_delete_message">%1$s\n\n%2$s will be deleted with root permissions. This can\'t be undone.</string>
+<string name="root_delete_refused">Not deleting %1$s: %2$s.</string>
+<string name="root_delete_reason_system">it\'s a system location</string>
+<string name="root_delete_reason_storage_root">it\'s a storage volume, user or app-data root</string>
+<string name="root_delete_reason_mount">it contains the mount point %1$s</string>
+<string name="root_delete_done">Deleted %1$s</string>
+<string name="root_delete_failed">Couldn\'t delete everything in %1$s. Rescan to see what\'s left.</string>
 <string name="delete_summary">%1$d files, total size: %2$s</string>
 <string name="change_filter">Filter...</string>
 <string name="apps_filter">Apps Filter</string>
@@ -91,7 +103,7 @@
     <string name="button_install_filemanager">Install Solid Explorer</string>
     <string name="graph_media">Media</string>
     <string name="graph_apps">Apps</string>
-    <string name="warn_on_file_select">Press menu to preview or delete</string>
+    <string name="warn_on_file_select">Press and hold for Open, Share, Copy path or Delete</string>
     <string-array name="select_apps">
   <item>On device.</item>
   <item>On SD card.</item>
